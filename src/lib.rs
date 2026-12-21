@@ -7,6 +7,8 @@ pub use ssh_session::*;
 
 mod ssh_credentials;
 pub use ssh_credentials::*;
+mod host_key_check;
+pub use host_key_check::*;
 mod ssh_session_single_threaded;
 pub use ssh_session_single_threaded::*;
 mod ssh_session_wrapper;

@@ -37,6 +37,24 @@ Auth variants:
 * `SshAuthenticationType::UserNameAndPassword(password)`.
 * `SshAuthenticationType::PrivateKey { private_key_content, pass_phrase }`.
 
+### Checking the server's key
+
+A session takes any key the server shows, unless it is made with a check. When what goes
+through the session must not reach anyone but that server (keys, passwords, data), check its
+key against known_hosts, as OpenSSH's `StrictHostKeyChecking yes` does: a host that is not
+there, or is there with another key, is not connected to.
+
+```rust
+use my_ssh::{SshHostKeyCheck, SshSession};
+
+let session = Arc::new(SshSession::new_with_host_key_check(
+    creds,
+    SshHostKeyCheck::KnownHosts, // ~/.ssh/known_hosts; KnownHostsAt(path) for another file
+));
+```
+
+`SshHostKeyCheck::AcceptAny` is what `SshSession::new` and the pool use.
+
 ## Exec
 
 ### One-shot

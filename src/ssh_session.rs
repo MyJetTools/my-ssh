@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     ForwardTarget, RemotePortForwardError, RemoteProcess, SshAsyncChannel, SshCredentials,
-    SshPortForwardTunnel, SshSessionSingleThreaded, SshSessionWrapper,
+    SshHostKeyCheck, SshPortForwardTunnel, SshSessionSingleThreaded, SshSessionWrapper,
 };
 
 use super::SshSessionError;
@@ -15,11 +15,19 @@ use super::SshSessionError;
 pub struct SshSessionInnerL {
     inner: Arc<Mutex<SshSessionSingleThreaded>>,
     pub credentials: Arc<SshCredentials>,
+    pub host_key_check: SshHostKeyCheck,
     pub id: i64,
 }
 
 impl SshSessionInnerL {
     pub fn new(credentials: Arc<SshCredentials>) -> Self {
+        Self::new_with_host_key_check(credentials, SshHostKeyCheck::AcceptAny)
+    }
+
+    pub fn new_with_host_key_check(
+        credentials: Arc<SshCredentials>,
+        host_key_check: SshHostKeyCheck,
+    ) -> Self {
         let id = DateTimeAsMicroseconds::now().unix_microseconds;
 
         let using = match credentials.as_ref() {
@@ -44,6 +52,7 @@ impl SshSessionInnerL {
         Self {
             inner: Arc::new(Mutex::new(SshSessionSingleThreaded::new())),
             credentials,
+            host_key_check,
             id,
         }
     }
@@ -86,7 +95,9 @@ impl SshSessionInnerL {
 
     async fn acquire(&self) -> Result<Arc<SshSessionWrapper>, SshSessionError> {
         let mut guard = self.inner.lock().await;
-        guard.get(&self.credentials).await
+        guard
+            .get_with_host_key_check(&self.credentials, &self.host_key_check)
+            .await
     }
 
     pub async fn disconnect(&self, reason: String) {
@@ -145,9 +156,25 @@ pub struct SshSession {
 }
 
 impl SshSession {
+    /// A session to the server `credentials` name, opened when it is first used. It takes any
+    /// key the server shows: see [`SshSession::new_with_host_key_check`].
     pub fn new(credentials: Arc<SshCredentials>) -> Self {
         Self {
             inner: Arc::new(SshSessionInnerL::new(credentials)),
+        }
+    }
+
+    /// As [`SshSession::new`], the key the server shows checked as `host_key_check` says: a
+    /// server that fails the check is not connected to.
+    pub fn new_with_host_key_check(
+        credentials: Arc<SshCredentials>,
+        host_key_check: SshHostKeyCheck,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SshSessionInnerL::new_with_host_key_check(
+                credentials,
+                host_key_check,
+            )),
         }
     }
 

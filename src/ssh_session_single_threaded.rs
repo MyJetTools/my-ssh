@@ -5,18 +5,36 @@ use russh::client;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg};
 
-use crate::{SshAsyncSession, SshCredentials, SshSessionError, SshSessionWrapper};
+use crate::{
+    SshAsyncSession, SshCredentials, SshHostKeyCheck, SshSessionError, SshSessionWrapper,
+};
 
-pub struct MySshClientHandler;
+/// The client side of a session: it checks the key the server shows as `host_key_check` says.
+pub struct MySshClientHandler {
+    host: String,
+    port: u16,
+    host_key_check: SshHostKeyCheck,
+}
+
+impl MySshClientHandler {
+    pub fn new(host: String, port: u16, host_key_check: SshHostKeyCheck) -> Self {
+        Self {
+            host,
+            port,
+            host_key_check,
+        }
+    }
+}
 
 impl client::Handler for MySshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        self.host_key_check
+            .check(&self.host, self.port, server_public_key)
     }
 }
 
@@ -37,11 +55,26 @@ impl SshSessionSingleThreaded {
         &mut self,
         credentials: &Arc<SshCredentials>,
     ) -> Result<Arc<SshSessionWrapper>, SshSessionError> {
+        self.get_with_host_key_check(credentials, &SshHostKeyCheck::AcceptAny)
+            .await
+    }
+
+    /// The session, opened when there is none yet, with the server's key checked as
+    /// `host_key_check` says.
+    pub async fn get_with_host_key_check(
+        &mut self,
+        credentials: &Arc<SshCredentials>,
+        host_key_check: &SshHostKeyCheck,
+    ) -> Result<Arc<SshSessionWrapper>, SshSessionError> {
         if self.ssh_session.is_none() {
             let creds = credentials.clone();
+            let host_key_check = host_key_check.clone();
             // Run the russh init in its own task to avoid leaking russh's
             // internal HRTB future state into the calling spawned future.
-            let session = tokio::spawn(init_ssh_session_owned(creds))
+            let session = tokio::spawn(init_ssh_session_with_host_key_check(
+                creds,
+                host_key_check,
+            ))
                 .await
                 .map_err(|e| SshSessionError::Other(format!("join error: {:?}", e)))??;
             self.ssh_session = Some(SshSessionWrapper::new(session).into());
@@ -71,6 +104,14 @@ pub async fn init_ssh_session(
 
 pub async fn init_ssh_session_owned(
     ssh_credentials: Arc<SshCredentials>,
+) -> Result<SshAsyncSession, SshSessionError> {
+    init_ssh_session_with_host_key_check(ssh_credentials, SshHostKeyCheck::AcceptAny).await
+}
+
+/// A session opened with `ssh_credentials`, the server's key checked as `host_key_check` says.
+pub async fn init_ssh_session_with_host_key_check(
+    ssh_credentials: Arc<SshCredentials>,
+    host_key_check: SshHostKeyCheck,
 ) -> Result<SshAsyncSession, SshSessionError> {
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(30));
@@ -114,21 +155,33 @@ pub async fn init_ssh_session_owned(
         },
     };
 
+    let handler = |(host, port): &(String, u16)| {
+        MySshClientHandler::new(host.clone(), *port, host_key_check.clone())
+    };
+
     match prepared {
         PreparedAuth::Agent { addr, user_name } => {
-            ssh_agent_authenticate(config, addr, user_name).await
+            let handler = handler(&addr);
+            ssh_agent_authenticate(config, addr, user_name, handler).await
         }
         PreparedAuth::Password {
             addr,
             user_name,
             password,
-        } => password_authenticate(config, addr, user_name, password).await,
+        } => {
+            let handler = handler(&addr);
+            password_authenticate(config, addr, user_name, password, handler).await
+        }
         PreparedAuth::PrivateKey {
             addr,
             user_name,
             private_key,
             passphrase,
-        } => private_key_authenticate(config, addr, user_name, private_key, passphrase).await,
+        } => {
+            let handler = handler(&addr);
+            private_key_authenticate(config, addr, user_name, private_key, passphrase, handler)
+                .await
+        }
     }
 }
 
@@ -155,8 +208,9 @@ async fn password_authenticate(
     addr: (String, u16),
     user_name: String,
     password: String,
+    handler: MySshClientHandler,
 ) -> Result<SshAsyncSession, SshSessionError> {
-    let mut session = client::connect(config, addr, MySshClientHandler).await?;
+    let mut session = client::connect(config, addr, handler).await?;
     let auth_res = session.authenticate_password(user_name, password).await?;
     if !auth_res.success() {
         return Err(SshSessionError::SshAuthenticationError);
@@ -170,8 +224,9 @@ async fn private_key_authenticate(
     user_name: String,
     private_key: String,
     passphrase: Option<String>,
+    handler: MySshClientHandler,
 ) -> Result<SshAsyncSession, SshSessionError> {
-    let mut session = client::connect(config, addr, MySshClientHandler).await?;
+    let mut session = client::connect(config, addr, handler).await?;
 
     let key =
         PrivateKey::from_openssh(private_key.as_bytes()).map_err(russh::keys::Error::from)?;
@@ -204,8 +259,9 @@ async fn ssh_agent_authenticate(
     config: Arc<client::Config>,
     addr: (String, u16),
     user_name: String,
+    handler: MySshClientHandler,
 ) -> Result<SshAsyncSession, SshSessionError> {
-    let mut session = client::connect(config, addr, MySshClientHandler).await?;
+    let mut session = client::connect(config, addr, handler).await?;
 
     #[cfg(unix)]
     let mut agent = AgentClient::connect_env()
